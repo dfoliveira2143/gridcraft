@@ -1,11 +1,49 @@
 use super::create::pivot_json;
 use super::params::{area_param, func_param, position_param, show_as_param};
-use super::*;
+use super::{
+    Json, PivotCalcField, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotShowAs, PivotTable, PivotValue, Result, Session, Workbook, bad,
+    bool_param, edit, find_pivot, json, ok, other, pv, str_param, u32_param,
+};
 
 // ---------------------------------------------------------------- layout editing (pure)
 
 pub(super) fn in_axes(pt: &PivotTable, field: &str) -> bool {
     pt.rows.iter().chain(pt.columns.iter()).any(|f| f.source_col.eq_ignore_ascii_case(field))
+}
+
+/// The name `field` has in the PivotTable (a field keeps the spaces of its source header, `Region `):
+/// the stored name equal to it ignoring case, else the one equal to it without its outer spaces
+/// when exactly one is; `field` itself when none is. Only the names in `area` count (`rows`,
+/// `columns`, `axes` for both, `values` for value fields and their captions, `filters`, or `any`),
+/// so a value caption can't stand in for an axis field of the same trimmed name.
+pub(super) fn stored_name(pt: &PivotTable, field: &str, area: &str) -> String {
+    let mut names: Vec<&str> = vec![];
+    if matches!(area, "rows" | "axes" | "any") {
+        names.extend(pt.rows.iter().map(|f| f.source_col.as_str()));
+    }
+    if matches!(area, "columns" | "axes" | "any") {
+        names.extend(pt.columns.iter().map(|f| f.source_col.as_str()));
+    }
+    if matches!(area, "filters" | "any") {
+        names.extend(pt.filters.iter().map(|f| f.source_col.as_str()));
+    }
+    if matches!(area, "values" | "any") {
+        for v in &pt.values {
+            names.push(&v.source_col);
+            names.push(&v.name);
+        }
+    }
+    if let Some(n) = names.iter().find(|n| n.eq_ignore_ascii_case(field)) {
+        return n.to_string();
+    }
+    let key = field.trim().to_lowercase();
+    let mut found: Vec<&str> = names.iter().copied().filter(|n| n.trim().to_lowercase() == key).collect();
+    found.sort_by_key(|n| n.to_lowercase());
+    found.dedup_by_key(|n| n.to_lowercase());
+    match found.as_slice() {
+        [one] => one.to_string(),
+        _ => field.to_string(),
+    }
 }
 
 /// Name of the Σ Values pseudo-field (where the value fields sit when there are two or more).
@@ -103,17 +141,22 @@ fn auto_name(f: PivotFunc, field: &str) -> String {
     format!("{} of {field}", pv::func_caption(f))
 }
 
+/// A calculated field is evaluated on the report's totals, not per source record, so there is
+/// no set of values to count the distinct members of.
+const NO_CALC_DISTINCT: &str = "A calculated field can't use Distinct Count.";
+
 /// Adds `field` to an area (moving it out of the other axis areas).
-pub(super) fn add_to_area(
-    cmd: &str,
-    pt: &mut PivotTable,
-    src: &pv::Source,
-    field: &str,
-    area: &str,
-    func: Option<PivotFunc>,
-    name: Option<&str>,
-    position: Option<usize>,
-) -> Result<()> {
+pub(super) struct AreaPlacement<'a> {
+    pub cmd: &'a str,
+    pub field: &'a str,
+    pub area: &'a str,
+    pub func: Option<PivotFunc>,
+    pub name: Option<&'a str>,
+    pub position: Option<usize>,
+}
+
+pub(super) fn add_to_area(pt: &mut PivotTable, src: &pv::Source, placement: AreaPlacement<'_>) -> Result<()> {
+    let AreaPlacement { cmd, field, area, func, name, position } = placement;
     let is_calc = src.col(field).is_none() && calc_field(pt, field).is_some();
     if is_calc && area != "values" {
         return Err(other("A calculated field can only be placed in the Values area."));
@@ -136,6 +179,9 @@ pub(super) fn add_to_area(
             }
             let numeric = is_calc || src.col(&field).and_then(|c| src.numeric.get(c).copied()).unwrap_or(false);
             let f = func.unwrap_or(if numeric { PivotFunc::Sum } else { PivotFunc::Count });
+            if is_calc && f == PivotFunc::DistinctCount {
+                return Err(other(NO_CALC_DISTINCT));
+            }
             let base = match name {
                 Some(n) if !n.trim().is_empty() => {
                     if src.col(n).is_some() {
@@ -300,7 +346,7 @@ pub(super) fn add_field(s: &mut Session, p: &Json) -> Result<Json> {
     let name = str_param(p, "name").map(str::to_string);
     let pos = position_param(p);
     update(s, p, |pt, src, _| {
-        add_to_area(C, pt, src, &field, area, func, name.as_deref(), pos)?;
+        add_to_area(pt, src, AreaPlacement { cmd: C, field: &field, area, func, name: name.as_deref(), position: pos })?;
         Ok(json!({"field": canonical_any(C, pt, src, &field)?, "area": area}))
     })
 }
@@ -364,7 +410,7 @@ pub(super) fn calculated_field(s: &mut Session, p: &Json) -> Result<Json> {
             return Err(bad(C, format!("`{canon}` refers to itself through its formula")));
         }
         if existing.is_none() && to_values && !pt.values.iter().any(|v| v.source_col.eq_ignore_ascii_case(&canon)) {
-            add_to_area(C, pt, src, &canon, "values", Some(PivotFunc::Sum), None, None)?;
+            add_to_area(pt, src, AreaPlacement { cmd: C, field: &canon, area: "values", func: Some(PivotFunc::Sum), name: None, position: None })?;
         }
         Ok(json!({
             "name": canon,
@@ -382,6 +428,7 @@ pub(super) fn remove_field(s: &mut Session, p: &Json) -> Result<Json> {
         None => None,
     };
     update(s, p, |pt, _, _| {
+        let field = stored_name(pt, &field, area.unwrap_or("any"));
         match area {
             Some(a) => {
                 remove_from_area(C, pt, &field, a)?;
@@ -407,6 +454,7 @@ pub(super) fn move_field(s: &mut Session, p: &Json) -> Result<Json> {
     let to = area_param(C, str_param(p, "to"))?;
     let pos = position_param(p);
     update(s, p, |pt, src, _| {
+        let field = stored_name(pt, &field, from);
         if is_values_field(src, &field) {
             return move_values_field(C, pt, from, to, pos);
         }
@@ -452,7 +500,7 @@ pub(super) fn move_field(s: &mut Session, p: &Json) -> Result<Json> {
         let kept = pt.rows.iter().chain(pt.columns.iter()).find(|f| f.source_col.eq_ignore_ascii_case(&field)).cloned();
         let hidden = pt.filters.iter().find(|f| f.source_col.eq_ignore_ascii_case(&field)).cloned();
         let src_field = remove_from_area(C, pt, &field, from)?;
-        add_to_area(C, pt, src, &src_field, to, None, None, pos)?;
+        add_to_area(pt, src, AreaPlacement { cmd: C, field: &src_field, area: to, func: None, name: None, position: pos })?;
         if matches!(to, "rows" | "columns") {
             let list = if to == "rows" { &mut pt.rows } else { &mut pt.columns };
             if let (Some(k), Some(slot)) = (kept, list.iter_mut().find(|f| f.source_col.eq_ignore_ascii_case(&src_field))) {
@@ -483,6 +531,7 @@ pub(super) fn value_settings(s: &mut Session, p: &Json) -> Result<Json> {
     let name = str_param(p, "name").map(str::to_string);
     let fmt = p.get("numberFormat").cloned();
     update(s, p, |pt, src, _| {
+        let field = field.as_deref().map(|f| stored_name(pt, f, "values"));
         let i = match (index, &field) {
             (Some(i), _) => i,
             (None, Some(f)) => pt
@@ -502,10 +551,17 @@ pub(super) fn value_settings(s: &mut Session, p: &Json) -> Result<Json> {
         let cur = pt.values.get(i).cloned().ok_or_else(|| bad(C, "no value field at that index"))?;
         let mut v = cur.clone();
         if let Some(f) = func {
+            if f == PivotFunc::DistinctCount && src.col(&cur.source_col).is_none() && calc_field(pt, &cur.source_col).is_some() {
+                return Err(other(NO_CALC_DISTINCT));
+            }
             v.func = f;
-            // An automatic caption follows the function.
-            let auto = auto_name(cur.func, &cur.source_col);
-            if cur.name.eq_ignore_ascii_case(&auto) || cur.name.strip_prefix(auto.as_str()).is_some_and(|r| r.chars().all(|c| c.is_ascii_digit())) {
+            // An automatic caption follows the function. Count Numbers was captioned "Count
+            // Numbers of …" before it took Excel's "Count of …", and saved workbooks still carry it.
+            let is_auto = |base: &str| {
+                cur.name.eq_ignore_ascii_case(base) || cur.name.strip_prefix(base).is_some_and(|r| r.chars().all(|c| c.is_ascii_digit()))
+            };
+            let legacy = cur.func == PivotFunc::CountNumbers && is_auto(&format!("Count Numbers of {}", cur.source_col));
+            if is_auto(&auto_name(cur.func, &cur.source_col)) || legacy {
                 v.name = unique_value_name(pt, &auto_name(f, &cur.source_col), Some(i));
             }
         }
@@ -533,6 +589,12 @@ pub(super) fn value_settings(s: &mut Session, p: &Json) -> Result<Json> {
             None => {}
         }
         let name = v.name.clone();
+        // Fields sorted by this value field follow its new caption.
+        for f in pt.rows.iter_mut().chain(pt.columns.iter_mut()) {
+            if f.sort_by.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(&cur.name)) {
+                f.sort_by = Some(name.clone());
+            }
+        }
         if let Some(slot) = pt.values.get_mut(i) {
             *slot = v;
         }
