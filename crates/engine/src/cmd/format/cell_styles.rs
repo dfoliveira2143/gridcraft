@@ -1,4 +1,6 @@
-use super::*;
+use super::{
+    ACCOUNTING, BorderLine, BorderStyle, Borders, COMMA, Color, Fill, Json, NumFmt, Result, Session, Style, Theme, apply_style, bad, str_param,
+};
 
 /// Built-in cell styles (our own palette).
 pub fn builtin_cell_style(name: &str, theme: &Theme) -> Option<Style> {
@@ -189,7 +191,7 @@ pub(super) fn cell_style(s: &mut Session, p: &Json) -> Result<Json> {
         } else {
             let keep_fmt = st.num_fmt.clone();
             *st = style.clone();
-            if style.num_fmt.as_str() == "General" {
+            if style.num_fmt.is_general() {
                 st.num_fmt = keep_fmt;
             }
         }
