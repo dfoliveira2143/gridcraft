@@ -1,5 +1,8 @@
 use super::create::{insert_pivot, source_param};
-use super::*;
+use super::{
+    Anchor, CellRef, Chart, ChartKind, EngineError, Json, LegendPos, PivotDateGroup, Result, Session, Workbook, anchor_mode_param, bad, cell_param,
+    edit, f64_param, find_pivot, json, other, pv, str_param,
+};
 
 // ---------------------------------------------------------------- PivotChart
 
@@ -23,6 +26,10 @@ fn chart_pivot(s: &Session, p: &Json) -> Result<(usize, usize)> {
     find_pivot(s, p)
 }
 
+/// Inserts a PivotChart linked to the selected PivotTable.
+///
+/// Resolves the source PivotTable and creates its chart series.
+/// The new chart uses Excel-compatible style 2 by default.
 pub(super) fn insert_pivot_chart(s: &mut Session, p: &Json) -> Result<Json> {
     let (si, pi) = chart_pivot(s, p)?;
     let d = s.doc()?;
@@ -62,8 +69,11 @@ pub(super) fn insert_pivot_chart(s: &mut Session, p: &Json) -> Result<Json> {
         series,
         legend: if matches!(kind, ChartKind::Pie | ChartKind::Doughnut) { LegendPos::Right } else { LegendPos::Bottom },
         data_labels: false,
+        data_table: None,
         gridlines: !matches!(kind, ChartKind::Pie | ChartKind::Doughnut | ChartKind::Treemap | ChartKind::Sunburst | ChartKind::Funnel),
-        style: 1,
+        hole_size: 75,
+        first_slice_angle: 0,
+        style: 2,
         x_title: None,
         y_title: None,
         source: None,
