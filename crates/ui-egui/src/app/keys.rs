@@ -1,4 +1,4 @@
-use super::*;
+use super::{Json, SheetApp, backstage, json, keytips};
 
 impl SheetApp {
     pub(super) fn ribbon_keys(&mut self, ctx: &egui::Context) {
@@ -15,7 +15,7 @@ impl SheetApp {
             && self.grid.filter_menu.is_none()
             && self.grid.list_picker.is_none()
             && self.grid.renaming_tab.is_none()
-            && (before.is_some() || !egui::Popup::is_any_open(ctx));
+            && (before.is_some() || !crate::controls::any_popup_open(ctx));
         let actions = self.keytips.process(ctx, enabled);
         // Backing out of F to the tab letters, or finishing an F sequence, closes the File view
         // that Alt, F opened: the command runs on the sheet, as it did without the view.
@@ -38,13 +38,6 @@ impl SheetApp {
                 keytips::Action::Command(id) => self.run_or_alert(id, json!({})),
                 keytips::Action::CommandWith(id, params) => {
                     let params: Json = serde_json::from_str(params).unwrap_or_else(|_| json!({}));
-                    // A Borders preset picked by key tip becomes the split button's face, as a
-                    // click on the same menu item does.
-                    if id == "home.borders"
-                        && let Some(preset) = params.get("preset").and_then(Json::as_str)
-                    {
-                        self.grid.last_border = preset.to_string();
-                    }
                     self.run_or_alert(id, params);
                 }
                 keytips::Action::Dialog(name) => self.open_dialog(name, json!({})),
@@ -59,7 +52,22 @@ impl SheetApp {
                 // Route to the ribbon control that owns this keytip: it opens its dropdown or
                 // runs its click handler with the right params (the engine command alone would
                 // be missing them).
-                keytips::Action::Control(id) => self.ui.keytip_invoke = Some(id),
+                //
+                // A control on another tab (a legacy menu key such as Alt+I, S for the Symbol
+                // gallery) shows its tab first, so the control is drawn and takes the request.
+                keytips::Action::Control(id) => {
+                    // A collapsed ribbon draws no controls either: it is expanded the same way.
+                    let other_tab = gridcraft_engine::find_command(id).and_then(|c| c.menu.first()).filter(|t| **t != self.ui.ribbon_tab);
+                    if other_tab.is_some() || self.ui.ribbon_collapsed {
+                        if let Some(tab) = other_tab {
+                            self.run_or_alert("ui.ribbonTab", json!({"tab": tab}));
+                        }
+                        self.ui.ribbon_collapsed = false;
+                        self.ui.keytip_invoke_next = Some(id);
+                    } else {
+                        self.ui.keytip_invoke = Some(id);
+                    }
+                }
             }
         }
     }

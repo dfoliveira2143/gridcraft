@@ -18,6 +18,8 @@ thread_local! {
     static INFOS: RefCell<egui::ViewportIdMap<ViewportInfo>> = RefCell::new(egui::ViewportIdMap::default());
     /// The viewport commands the app sent this frame.
     static SENT: RefCell<Vec<(ViewportId, ViewportCommand)>> = const { RefCell::new(Vec::new()) };
+    /// Input events for the root window's next frame (a key pressed in it).
+    static EVENTS: RefCell<Vec<egui::Event>> = const { RefCell::new(Vec::new()) };
 }
 
 fn record(mut out: egui::FullOutput) {
@@ -40,6 +42,7 @@ impl Desk {
     fn new(quit_with_last_window: bool) -> Desk {
         INFOS.with(|i| i.borrow_mut().clear());
         let ctx = Context::default();
+        gridcraft_ui_egui::framework::install_headless(&ctx);
         ctx.set_embed_viewports(false);
         Context::set_immediate_viewport_renderer(|ctx, viewport| {
             let id = viewport.ids.this;
@@ -65,6 +68,7 @@ impl Desk {
         let mut input = RawInput { viewport_id: ViewportId::ROOT, ..RawInput::default() };
         input.viewports = INFOS.with(|i| i.borrow().clone());
         input.viewports.entry(ViewportId::ROOT).or_default();
+        input.events = EVENTS.with(|e| std::mem::take(&mut *e.borrow_mut()));
         let Desk { ctx, app, windows } = self;
         let mut act = Some(act);
         let out = ctx.clone().run_ui(input, |ui| {
@@ -74,6 +78,7 @@ impl Desk {
             }
             app.logic(&ctx);
             windows.logic(app, &ctx);
+            app.close_path(&ctx);
             windows.show(app, ui);
         });
         record(out);
@@ -115,10 +120,92 @@ impl Desk {
         let uid = self.app.session.documents()[doc].uid;
         self.app.session.doc_window(uid).unwrap_or_default()
     }
+
+    /// The user presses `key` in the root window.
+    fn key(&mut self, key: egui::Key) -> Vec<(ViewportId, ViewportCommand)> {
+        EVENTS.with(|e| {
+            e.borrow_mut().push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE })
+        });
+        let mut sent = self.frame_with(|_, _| {});
+        sent.extend(self.frames(2));
+        sent
+    }
+
+    /// Opens the step editor on a new macro in the active window and edits it, so the draft has
+    /// unsaved changes.
+    fn edited_new_macro(&mut self) {
+        self.app.open_dialog("macroEditor", json!({}));
+        self.frames(3);
+        if let Some(ed) = self.app.macros.editor.as_mut() {
+            ed.draft.steps.push(gridcraft_engine::model::Step::command("cell.set", json!({"cell": "A1", "input": "7"})));
+            ed.dirty = true;
+        }
+        self.frames(2);
+    }
 }
 
 fn sent_to(sent: &[(ViewportId, ViewportCommand)], vp: ViewportId, cmd: &ViewportCommand) -> bool {
     sent.iter().any(|(id, c)| *id == vp && c == cmd)
+}
+
+fn tab_strip_control(app: &mut SheetApp, ctx: &Context, method: &str, params: serde_json::Value) -> serde_json::Value {
+    let gridcraft_ui_egui::control::Outcome::Done(reply) = gridcraft_ui_egui::control::handle(app, ctx, method, &params) else {
+        panic!("{method} must reply without waiting");
+    };
+    assert_eq!(reply["ok"], true, "{reply}");
+    reply["result"].clone()
+}
+
+#[test]
+fn tab_strip_ratio_waits_for_the_foreground_child_after_root_draws() {
+    let mut desk = Desk::new(true);
+    let root = desk.window_of(0);
+    desk.app.run("file.new", json!({})).unwrap();
+    desk.frames(3);
+    let child = desk.window_of(1);
+    assert_eq!(desk.viewport(root), ViewportId::ROOT);
+    assert_ne!(desk.viewport(child), ViewportId::ROOT);
+    assert_eq!(desk.app.session.active_window(), Some(child));
+
+    desk.frame_with(|app, ctx| {
+        assert_eq!(app.session.active_window(), Some(child));
+        tab_strip_control(app, ctx, "view.setTabStripRatio", json!({"ratio": 0.55}));
+    });
+    desk.frames(3);
+    desk.frame_with(|app, ctx| {
+        assert_eq!(app.session.active_window(), Some(child));
+        let ratio = tab_strip_control(app, ctx, "ui.inspect", json!({}))["tabStripRatio"].as_f64().unwrap();
+        assert!((ratio - 0.55).abs() < 0.002, "child ratio: {ratio}");
+        app.enter_window(root);
+        assert!(app.grid.tab_shares.is_empty(), "root kept its default splitter");
+    });
+}
+
+#[test]
+fn tab_strip_ratio_is_discarded_after_a_real_window_switch_or_close() {
+    let mut desk = Desk::new(true);
+    let root = desk.window_of(0);
+    desk.app.run("file.new", json!({})).unwrap();
+    desk.frames(3);
+    let child = desk.window_of(1);
+
+    desk.frame_with(|app, ctx| {
+        assert_eq!(app.session.active_window(), Some(child));
+        tab_strip_control(app, ctx, "view.setTabStripRatio", json!({"ratio": 0.55}));
+        app.enter_window(root);
+        app.enter_window(child);
+    });
+    assert_eq!(desk.app.session.active_window(), Some(child));
+    assert!(desk.app.grid.tab_shares.is_empty(), "switching back must not replay the request");
+
+    desk.frame_with(|app, ctx| {
+        tab_strip_control(app, ctx, "view.setTabStripRatio", json!({"ratio": 0.55}));
+        app.session.close_window(child);
+    });
+    desk.frames(2);
+    assert!(desk.app.session.window(child).is_none());
+    assert_eq!(desk.app.session.active_window(), Some(root));
+    assert!(desk.app.grid.tab_shares.is_empty(), "closing the target leaves the survivor untouched");
 }
 
 #[test]
@@ -230,6 +317,23 @@ fn quit_asks_about_each_unsaved_workbook_in_its_window_and_cancel_stops() {
     assert_eq!(desk.app.dialog.as_ref().map(|d| d.name()), Some("saveChanges"));
     let sent = desk.answer(SaveAnswer::DontSave);
     assert!(sent_to(&sent, ViewportId::ROOT, &ViewportCommand::Close), "both answered: the app quits: {sent:?}");
+}
+
+#[test]
+fn a_quit_question_brings_its_window_to_the_front_from_the_background() {
+    // A Dock quit reaches the app while it is behind other apps, hidden or minimized.
+    let mut desk = Desk::new(true);
+    desk.app.run("cell.set", json!({"cell": "A1", "input": "1"})).unwrap();
+    desk.frames(3);
+    let w = desk.window_of(0);
+
+    let sent = desk.frame_with(|app, ctx| app.request_quit(ctx));
+    assert_eq!(desk.app.dialog.as_ref().map(|d| d.name()), Some("saveChanges"));
+    for cmd in [ViewportCommand::Visible(true), ViewportCommand::Minimized(false), ViewportCommand::Focus] {
+        assert!(sent_to(&sent, desk.viewport(w), &cmd), "{cmd:?} missing: {sent:?}");
+    }
+    let sent = desk.frames(2);
+    assert!(!sent_to(&sent, desk.viewport(w), &ViewportCommand::Focus), "only once: {sent:?}");
 }
 
 #[test]
@@ -416,7 +520,284 @@ fn arrange_all_lays_out_the_native_windows_active_first() {
     // Without parameters, as a script calls it: tiled.
     let r = desk.app.run("view.arrangeAll", json!({})).unwrap();
     assert_eq!(r["arrange"], "tiled");
-    let tiled = gridcraft_ui_egui::doc_windows::arrange_rects("tiled", 3, craft_window::Rect::new(0.0, 0.0, 1000.0, 800.0));
-    let r = |x, y, w, h| craft_window::Rect::new(x, y, w, h);
+    let r = |x, y, w, h| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+    let tiled = gridcraft_ui_egui::doc_windows::arrange_rects("tiled", 3, r(0.0, 0.0, 1000.0, 800.0));
     assert_eq!(tiled, [r(0.0, 0.0, 500.0, 400.0), r(500.0, 0.0, 500.0, 400.0), r(0.0, 400.0, 1000.0, 400.0)]);
+}
+
+#[test]
+fn quit_with_the_macro_editor_open_goes_on_once_the_editor_has_closed() {
+    let mut desk = Desk::new(false);
+    desk.app.run("macro.save", json!({"macro": {"name": "Kept", "steps": []}})).unwrap();
+    let d = desk.app.session.active_mut().unwrap();
+    d.saved = d.wb.clone();
+    desk.app.open_dialog("macroEditor", json!({"macro": "Kept"}));
+    desk.frames(3);
+    assert!(desk.app.macros.editor.is_some());
+    // The editor has nothing unsaved, so it closes; then the quit goes on as the app's quit, not
+    // as the editor window's close button (which would close only that workbook's window).
+    let mut sent = desk.frame_with(|app, ctx| app.request_quit(ctx));
+    sent.extend(desk.frames(2));
+    assert!(desk.app.macros.editor.is_none());
+    assert!(desk.app.allow_close, "the quit goes on: {sent:?}");
+    assert!(sent_to(&sent, ViewportId::ROOT, &ViewportCommand::Close), "{sent:?}");
+    assert_eq!(desk.app.session.documents().len(), 1, "the workbook was not closed on its own");
+}
+
+#[test]
+fn quit_takes_over_a_workbook_close_waiting_on_the_macro_editor() {
+    let mut desk = Desk::new(false);
+    let w1 = desk.window_of(0);
+    desk.app.open_dialog("macroEditor", json!({}));
+    desk.frames(3);
+    if let Some(ed) = desk.app.macros.editor.as_mut() {
+        ed.draft.steps.push(gridcraft_engine::model::Step::command("cell.set", json!({"cell": "A1", "input": "7"})));
+        ed.dirty = true;
+    }
+    desk.frames(2);
+    // Book2 has unsaved changes; Book1, with the editor, is saved.
+    desk.app.run("file.new", json!({})).unwrap();
+    desk.app.run("cell.set", json!({"cell": "A1", "input": "2"})).unwrap();
+    desk.frames(3);
+    let w2 = desk.window_of(1);
+    desk.app.enter_window(w1);
+    desk.frames(2);
+    // File › Close on Book1 waits on the editor's question; then Quit takes over.
+    let r = desk.app.run("file.close", json!({})).unwrap();
+    assert_eq!(r["closed"], false);
+    desk.frames(3);
+    desk.frame_with(|app, ctx| app.request_quit(ctx));
+    // Don't Save (the question's answer closes the editor without saving).
+    if let Some(ed) = desk.app.macros.editor.as_mut() {
+        ed.ask_close = false;
+        ed.dirty = false;
+        ed.close_requested = true;
+    }
+    desk.frames(3);
+    assert!(desk.app.macros.editor.is_none());
+    // The quit asks about Book2 in its window, as the quit's question, not as a File › Close.
+    assert_eq!(desk.app.session.active_window(), Some(w2));
+    let d = desk.app.dialog.as_ref().expect("Book2 is asked about");
+    assert_eq!(d.name(), "saveChanges");
+    assert_eq!(d.values.get("quit"), Some(&json!(true)), "{:?}", d.values);
+    assert_eq!(desk.app.session.documents().len(), 2, "nothing closed before the answer");
+}
+
+#[test]
+fn quit_with_a_draft_in_one_window_and_unsaved_cells_in_another_asks_in_order_and_cancel_stops_it() {
+    let mut desk = Desk::new(false);
+    // Book1 (the root window), saved, with an unsaved draft; Book2 with unsaved cells.
+    let w1 = desk.window_of(0);
+    desk.edited_new_macro();
+    desk.app.run("file.new", json!({})).unwrap();
+    desk.app.run("cell.set", json!({"cell": "A1", "input": "2"})).unwrap();
+    desk.frames(3);
+    let w2 = desk.window_of(1);
+    assert_eq!(desk.app.session.active_window(), Some(w2));
+    // Quit from Book2's window: the editor's question comes first, in Book1's window.
+    let mut sent = desk.frame_with(|app, ctx| app.request_quit(ctx));
+    sent.extend(desk.frames(2));
+    assert!(!sent_to(&sent, ViewportId::ROOT, &ViewportCommand::Close) && !desk.app.allow_close, "{sent:?}");
+    assert_eq!(desk.app.session.active_window(), Some(w1), "the editor's window comes forward");
+    assert!(desk.app.macros.editor.as_ref().is_some_and(|ed| ed.ask_close && ed.quit), "the editor asks");
+    assert_eq!(desk.app.dialog.as_ref().map(|d| d.name()), Some("macroEditor"), "no workbook is asked about yet");
+    // Don't Save (the question's answer closes the editor without saving).
+    if let Some(ed) = desk.app.macros.editor.as_mut() {
+        ed.ask_close = false;
+        ed.dirty = false;
+        ed.close_requested = true;
+    }
+    desk.frames(3);
+    assert!(desk.app.macros.editor.is_none());
+    // Book2 is asked about next, in its window, as the quit's question.
+    assert_eq!(desk.app.session.active_window(), Some(w2), "the unsaved workbook's window comes forward");
+    let d = desk.app.dialog.as_ref().expect("Book2 is asked about");
+    assert_eq!(d.name(), "saveChanges");
+    assert_eq!(d.values.get("title").and_then(serde_json::Value::as_str), Some("Book2"));
+    assert_eq!(d.values.get("quit"), Some(&json!(true)), "{:?}", d.values);
+    assert_eq!(desk.app.session.documents().len(), 2, "nothing closed before the answer");
+    // Cancel: the quit stops with both windows and workbooks open; the discarded draft stays
+    // discarded.
+    let sent = desk.answer(SaveAnswer::Cancel);
+    assert!(!sent_to(&sent, ViewportId::ROOT, &ViewportCommand::Close) && !desk.app.allow_close, "{sent:?}");
+    assert_eq!(desk.app.session.documents().len(), 2);
+    assert_eq!(desk.windows.shown_windows(), [w1, w2]);
+    assert!(desk.app.dialog.is_none() && desk.app.macros.editor.is_none());
+    assert!(desk.app.session.documents()[1].is_dirty(), "Book2 keeps its changes");
+    // A quit cancelled at the editor's question (Escape) stops before any workbook is asked about.
+    desk.app.enter_window(w1);
+    desk.edited_new_macro();
+    let mut sent = desk.frame_with(|app, ctx| app.request_quit(ctx));
+    sent.extend(desk.frames(2));
+    assert!(desk.app.macros.editor.as_ref().is_some_and(|ed| ed.ask_close && ed.quit), "the editor asks");
+    sent.extend(desk.key(egui::Key::Escape));
+    assert!(!sent_to(&sent, ViewportId::ROOT, &ViewportCommand::Close) && !desk.app.allow_close, "{sent:?}");
+    assert!(desk.app.macros.editor.as_ref().is_some_and(|ed| !ed.ask_close && !ed.quit && ed.draft.steps.len() == 1), "the draft is kept");
+    assert_eq!(desk.app.dialog.as_ref().map(|d| d.name()), Some("macroEditor"), "no Save Changes question followed");
+    assert_eq!(desk.app.session.documents().len(), 2);
+    assert_eq!(desk.windows.shown_windows(), [w1, w2]);
+}
+
+#[test]
+fn second_window_does_not_clobber_root_pending_dialog_list_press_or_popup_nav() {
+    use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, accesskit};
+
+    let mut desk = Desk::new(true);
+    desk.ctx.enable_accesskit();
+    let root = desk.window_of(0);
+    desk.app.run("formulas.defineName", json!({"name": "Alpha", "formula": "=Sheet1!$A$1"})).unwrap();
+    desk.app.run("formulas.defineName", json!({"name": "Beta", "formula": "=Sheet1!$B$2"})).unwrap();
+    desk.app.run("view.newWindow", json!({})).unwrap();
+    desk.frames(3);
+    let child = desk.windows.shown_windows().into_iter().find(|&w| w != root).expect("second window");
+
+    // Open Go To in both windows so both viewports render the same list widget id every frame.
+    desk.app.enter_window(child);
+    desk.app.open_dialog("goTo", json!({}));
+    desk.app.enter_window(root);
+    desk.app.open_dialog("goTo", json!({}));
+
+    let mut root_nodes: std::collections::HashMap<accesskit::NodeId, accesskit::Node> = std::collections::HashMap::new();
+    let run_root = |desk: &mut Desk, events: Vec<Event>, nodes: &mut std::collections::HashMap<accesskit::NodeId, accesskit::Node>| {
+        let mut input = RawInput { viewport_id: ViewportId::ROOT, ..RawInput::default() };
+        input.viewports = INFOS.with(|i| i.borrow().clone());
+        input.viewports.entry(ViewportId::ROOT).or_default();
+        input.events = events;
+        let Desk { ctx, app, windows } = desk;
+        app.before_input(ctx);
+        let out = ctx.clone().run_ui(input, |ui| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            windows.logic(app, &ctx);
+            app.close_path(&ctx);
+            windows.show(app, ui);
+        });
+        if let Some(update) = &out.platform_output.accesskit_update {
+            for (id, node) in &update.nodes {
+                nodes.insert(*id, node.clone());
+            }
+        }
+        record(out);
+    };
+
+    for _ in 0..6 {
+        run_root(&mut desk, Vec::new(), &mut root_nodes);
+    }
+
+    let find_node_rect = |nodes: &std::collections::HashMap<accesskit::NodeId, accesskit::Node>, role: accesskit::Role, label: &str| -> Rect {
+        nodes
+            .values()
+            .find(|n| n.role() == role && n.label() == Some(label))
+            .and_then(|n| n.bounds())
+            .map(|b| Rect::from_min_max(Pos2::new(b.x0 as f32, b.y0 as f32), Pos2::new(b.x1 as f32, b.y1 as f32)))
+            .unwrap_or_else(|| panic!("missing node {role:?} {label:?}"))
+    };
+
+    // 1. Shift+press on Beta in ROOT, hold across a frame where CHILD also renders its Go To list,
+    //    then release on Beta in ROOT: CHILD must not wipe ROOT's PendingDialogListPress.
+    let beta_pos = find_node_rect(&root_nodes, accesskit::Role::ListBoxOption, "Beta").center();
+    run_root(
+        &mut desk,
+        vec![
+            Event::ModifiersChanged(Modifiers::SHIFT),
+            Event::PointerMoved(beta_pos),
+            Event::PointerButton { pos: beta_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::SHIFT },
+        ],
+        &mut root_nodes,
+    );
+    desk.app.enter_window(root);
+    assert_eq!(desk.app.dialog.as_ref().unwrap().values["reference"], json!(""), "Shift+press waits for release");
+
+    run_root(
+        &mut desk,
+        vec![
+            Event::PointerButton { pos: beta_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::SHIFT },
+            Event::ModifiersChanged(Modifiers::NONE),
+        ],
+        &mut root_nodes,
+    );
+    for _ in 0..2 {
+        run_root(&mut desk, Vec::new(), &mut root_nodes);
+    }
+    desk.app.enter_window(root);
+    assert_eq!(
+        desk.app.dialog.as_ref().unwrap().values["reference"],
+        json!("Beta"),
+        "releasing Shift+click in ROOT still commits Beta while CHILD shows Go To"
+    );
+    desk.app.enter_window(child);
+    assert_eq!(desk.app.dialog.as_ref().unwrap().values["reference"], json!(""), "CHILD's Go To stays unchanged");
+
+    // Close both Go To dialogs.
+    desk.app.dialog = None;
+    desk.app.enter_window(root);
+    desk.app.dialog = None;
+    for _ in 0..3 {
+        run_root(&mut desk, Vec::new(), &mut root_nodes);
+    }
+
+    // 2. Open the Ribbon Fill Color popup (PopupKeyNav::TabOnly) in ROOT while CHILD renders every frame:
+    //    CHILD must not clobber ROOT's PassKeyState.popup_nav_cur, so ArrowDown in ROOT is left for
+    //    the swatch grid instead of forward_claimed_keys focusing the "No Fill" button.
+    for key in [Key::F10, Key::H, Key::H] {
+        run_root(
+            &mut desk,
+            vec![
+                Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+                Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+            ],
+            &mut root_nodes,
+        );
+        run_root(&mut desk, Vec::new(), &mut root_nodes);
+    }
+    for _ in 0..3 {
+        run_root(&mut desk, Vec::new(), &mut root_nodes);
+    }
+    let no_fill_node = root_nodes
+        .iter()
+        .find_map(|(id, n)| (n.role() == accesskit::Role::Button && n.label() == Some("No Fill")).then_some(*id))
+        .expect("Fill Color popup shows No Fill");
+    // Surrender focus so `!focused_in_popup` exercises forward_claimed_keys's popup_nav_prev lookup.
+    desk.ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+    });
+    run_root(&mut desk, Vec::new(), &mut root_nodes);
+    run_root(
+        &mut desk,
+        vec![
+            Event::Key { key: Key::ArrowDown, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+            Event::Key { key: Key::ArrowDown, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+        ],
+        &mut root_nodes,
+    );
+    let mut focused_node = None;
+    let out = {
+        let mut input = RawInput { viewport_id: ViewportId::ROOT, ..RawInput::default() };
+        input.viewports = INFOS.with(|i| i.borrow().clone());
+        input.viewports.entry(ViewportId::ROOT).or_default();
+        desk.app.before_input(&desk.ctx);
+        desk.ctx.clone().run_ui(input, |ui| {
+            let ctx = ui.ctx().clone();
+            desk.app.logic(&ctx);
+            desk.windows.logic(&mut desk.app, &ctx);
+            desk.app.close_path(&ctx);
+            desk.windows.show(&mut desk.app, ui);
+        })
+    };
+    if let Some(update) = &out.platform_output.accesskit_update {
+        focused_node = Some(update.focus);
+        for (id, node) in &update.nodes {
+            root_nodes.insert(*id, node.clone());
+        }
+    }
+    record(out);
+    assert_ne!(
+        focused_node,
+        Some(no_fill_node),
+        "ArrowDown in ROOT's Fill Color popup must focus a color swatch, not No Fill via clobbered popup_nav"
+    );
+    let focused_label = focused_node.and_then(|id| root_nodes.get(&id)).and_then(|n| n.label());
+    assert!(focused_label.is_some_and(|l| l.starts_with('#')), "ArrowDown in ROOT's Fill Color popup focused a hex swatch, got {focused_label:?}");
 }
